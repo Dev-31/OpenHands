@@ -4,36 +4,40 @@ export const openHands = axios.create({
   baseURL: `${window.location.protocol}//${import.meta.env.VITE_BACKEND_BASE_URL || window?.location.host}`,
 });
 
-// Helper function to check if a response contains an email verification error
+// Helper function to check if a response contains a specific error
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const checkForEmailVerificationError = (data: any): boolean => {
-  const EMAIL_NOT_VERIFIED = "EmailNotVerifiedError";
-
+const checkForErrorType = (data: any, errorType: string): boolean => {
   if (typeof data === "string") {
-    return data.includes(EMAIL_NOT_VERIFIED);
+    return data.includes(errorType);
   }
 
   if (typeof data === "object" && data !== null) {
     if ("message" in data) {
       const { message } = data;
       if (typeof message === "string") {
-        return message.includes(EMAIL_NOT_VERIFIED);
+        return message.includes(errorType);
       }
       if (Array.isArray(message)) {
         return message.some(
-          (msg) => typeof msg === "string" && msg.includes(EMAIL_NOT_VERIFIED),
+          (msg) => typeof msg === "string" && msg.includes(errorType),
         );
+      }
+    }
+
+    // Check 'error' field (used by middleware responses)
+    if ("error" in data) {
+      const { error } = data;
+      if (typeof error === "string") {
+        return error.includes(errorType);
       }
     }
 
     // Search any values in object in case message key is different
     return Object.values(data).some(
       (value) =>
-        (typeof value === "string" && value.includes(EMAIL_NOT_VERIFIED)) ||
+        (typeof value === "string" && value.includes(errorType)) ||
         (Array.isArray(value) &&
-          value.some(
-            (v) => typeof v === "string" && v.includes(EMAIL_NOT_VERIFIED),
-          )),
+          value.some((v) => typeof v === "string" && v.includes(errorType))),
     );
   }
 
@@ -44,13 +48,22 @@ const checkForEmailVerificationError = (data: any): boolean => {
 openHands.interceptors.response.use(
   (response: AxiosResponse) => response,
   (error: AxiosError) => {
-    // Check if it's a 403 error with the email verification message
-    if (
-      error.response?.status === 403 &&
-      checkForEmailVerificationError(error.response?.data)
-    ) {
-      if (window.location.pathname !== "/settings/user") {
-        window.location.reload();
+    // Check if it's a 403 error
+    if (error.response?.status === 403) {
+      // Check for email verification error
+      if (checkForErrorType(error.response?.data, "EmailNotVerifiedError")) {
+        if (window.location.pathname !== "/settings/user") {
+          window.location.reload();
+        }
+      }
+
+      // Check for onboarding not completed error
+      if (
+        checkForErrorType(error.response?.data, "OnboardingNotCompletedError")
+      ) {
+        if (window.location.pathname !== "/onboarding") {
+          window.location.href = "/onboarding";
+        }
       }
     }
 

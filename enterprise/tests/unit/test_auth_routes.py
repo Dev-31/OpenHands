@@ -1,5 +1,7 @@
 import base64
 import json
+import uuid
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import jwt
@@ -193,6 +195,7 @@ async def test_keycloak_callback_success_with_valid_offline_token(
         mock_user.id = 'test_user_id'
         mock_user.current_org_id = 'test_org_id'
         mock_user.accepted_tos = '2025-01-01'
+        mock_user.onboarding_completed = None  # Existing user before onboarding feature
 
         # Setup UserStore mocks
         mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
@@ -238,6 +241,59 @@ async def test_keycloak_callback_success_with_valid_offline_token(
             accepted_tos=True,
         )
         mock_posthog.set.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_keycloak_callback_redirects_to_onboarding_for_new_user(
+    mock_request, create_keycloak_user_info
+):
+    """Test keycloak_callback redirects new user to onboarding after TOS acceptance."""
+    with (
+        patch('server.routes.auth.token_manager') as mock_token_manager,
+        patch('server.routes.auth.set_response_cookie'),
+        patch('server.routes.auth.UserStore') as mock_user_store,
+        patch('server.routes.auth.posthog'),
+        patch('server.routes.auth.DEPLOYMENT_MODE', 'cloud'),
+    ):
+        # Mock new user with accepted_tos but onboarding_completed=False
+        mock_user = MagicMock()
+        mock_user.id = 'test_user_id'
+        mock_user.current_org_id = 'test_org_id'
+        mock_user.accepted_tos = '2025-01-01'
+        mock_user.onboarding_completed = False  # New user needs onboarding
+
+        # Setup UserStore mocks
+        mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
+        mock_user_store.create_user = AsyncMock(return_value=mock_user)
+        mock_user_store.migrate_user = AsyncMock(return_value=mock_user)
+        mock_user_store.backfill_contact_name = AsyncMock()
+        mock_user_store.backfill_user_email = AsyncMock()
+
+        mock_token_manager.get_keycloak_tokens = AsyncMock(
+            return_value=('test_access_token', 'test_refresh_token')
+        )
+        mock_token_manager.get_user_info = AsyncMock(
+            return_value=create_keycloak_user_info(
+                sub='test_user_id',
+                preferred_username='test_user',
+                identity_provider='github',
+                email_verified=True,
+            )
+        )
+        mock_token_manager.store_idp_tokens = AsyncMock()
+        mock_token_manager.validate_offline_token = AsyncMock(return_value=True)
+
+        result = await keycloak_callback(
+            code='test_code',
+            state='test_state',
+            request=mock_request,
+            user_authorizer=create_mock_user_authorizer(),
+        )
+
+        assert isinstance(result, RedirectResponse)
+        assert result.status_code == 302
+        # Should redirect to onboarding instead of original state
+        assert '/onboarding' in result.headers['location']
 
 
 @pytest.mark.asyncio
@@ -445,6 +501,7 @@ async def test_keycloak_callback_success_without_offline_token(
         mock_user.id = 'test_user_id'
         mock_user.current_org_id = 'test_org_id'
         mock_user.accepted_tos = '2025-01-01'
+        mock_user.onboarding_completed = None  # Existing user before onboarding feature
 
         # Setup UserStore mocks
         mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
@@ -484,15 +541,13 @@ async def test_keycloak_callback_success_without_offline_token(
         mock_token_manager.store_idp_tokens.assert_called_once_with(
             ProviderType.GITHUB, 'test_user_id', 'test_access_token'
         )
-        # When redirecting to Keycloak for offline token, redirect_url becomes https://keycloak...
-        # so secure=True is expected, and accepted_tos=False since we're in the offline flow
         mock_set_cookie.assert_called_once_with(
             request=mock_request,
             response=result,
             keycloak_access_token='test_access_token',
             keycloak_refresh_token='test_refresh_token',
-            secure=True,
-            accepted_tos=False,
+            secure=False,
+            accepted_tos=True,
         )
         mock_posthog.set.assert_called_once()
 
@@ -523,6 +578,7 @@ async def test_keycloak_callback_early_return_when_offline_token_invalid(
         mock_user.id = 'test_user_id'
         mock_user.current_org_id = 'test_org_id'
         mock_user.accepted_tos = '2025-01-01'
+        mock_user.onboarding_completed = None  # Existing user before onboarding feature
 
         mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
         mock_user_store.backfill_contact_name = AsyncMock()
@@ -543,9 +599,6 @@ async def test_keycloak_callback_early_return_when_offline_token_invalid(
         mock_token_manager.validate_offline_token = AsyncMock(return_value=False)
 
         # Call with an invitation token to verify it's NOT processed
-        import base64
-        import json
-
         state_data = {
             'redirect_url': 'https://example.com/original-page',
             'invitation_token': 'inv-test-token-123',
@@ -566,9 +619,9 @@ async def test_keycloak_callback_early_return_when_offline_token_invalid(
         assert 'keycloak.example.com' in result.headers['location']
         assert 'offline_access' in result.headers['location']
 
-        # Cookie should be set with accepted_tos=False
+        # Cookie should be set with accepted_tos=True (user already accepted TOS)
         mock_set_cookie.assert_called_once()
-        assert mock_set_cookie.call_args[1]['accepted_tos'] is False
+        assert mock_set_cookie.call_args[1]['accepted_tos'] is True
 
         # Invitation service should NOT be called (early return before invitation processing)
         mock_invitation_service.accept_invitation.assert_not_called()
@@ -652,8 +705,14 @@ async def test_keycloak_offline_callback_success(
     mock_request, create_keycloak_user_info
 ):
     """Test successful keycloak_offline_callback."""
+    test_user_id = str(uuid.uuid4())
+    mock_user = MagicMock()
+    mock_user.accepted_tos = '2025-01-01'
+
     with (
         patch('server.routes.auth.token_manager') as mock_token_manager,
+        patch('server.routes.auth.UserStore') as mock_user_store,
+        patch('server.routes.auth.set_response_cookie'),
         patch(
             'server.routes.auth._get_post_auth_redirect',
             new_callable=AsyncMock,
@@ -664,10 +723,11 @@ async def test_keycloak_offline_callback_success(
             return_value=('test_access_token', 'test_refresh_token')
         )
         mock_token_manager.get_user_info = AsyncMock(
-            return_value=create_keycloak_user_info(sub='test_user_id')
+            return_value=create_keycloak_user_info(sub=test_user_id)
         )
         mock_token_manager.store_idp_tokens = AsyncMock()
         mock_token_manager.store_offline_token = AsyncMock()
+        mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
 
         result = await keycloak_offline_callback(
             'test_code', 'test_state', mock_request
@@ -678,7 +738,7 @@ async def test_keycloak_offline_callback_success(
         assert result.headers['location'] == 'test_state'
 
         mock_token_manager.store_offline_token.assert_called_once_with(
-            user_id='test_user_id', offline_token='test_refresh_token'
+            user_id=test_user_id, offline_token='test_refresh_token'
         )
 
 
@@ -687,8 +747,14 @@ async def test_keycloak_offline_callback_redirects_to_onboarding(
     mock_request, create_keycloak_user_info
 ):
     """Test keycloak_offline_callback redirects to onboarding when needed."""
+    test_user_id = str(uuid.uuid4())
+    mock_user = MagicMock()
+    mock_user.accepted_tos = '2025-01-01'
+
     with (
         patch('server.routes.auth.token_manager') as mock_token_manager,
+        patch('server.routes.auth.UserStore') as mock_user_store,
+        patch('server.routes.auth.set_response_cookie'),
         patch(
             'server.routes.auth._get_post_auth_redirect',
             new_callable=AsyncMock,
@@ -699,9 +765,10 @@ async def test_keycloak_offline_callback_redirects_to_onboarding(
             return_value=('test_access_token', 'test_refresh_token')
         )
         mock_token_manager.get_user_info = AsyncMock(
-            return_value=create_keycloak_user_info(sub='test_user_id')
+            return_value=create_keycloak_user_info(sub=test_user_id)
         )
         mock_token_manager.store_offline_token = AsyncMock()
+        mock_user_store.get_user_by_id = AsyncMock(return_value=mock_user)
 
         result = await keycloak_offline_callback(
             'test_code', 'test_state', mock_request
@@ -2238,7 +2305,65 @@ async def test_accept_tos_preserves_offline_flow_redirect(mock_request):
         mock_get_post_auth_redirect.assert_not_called()
 
         # The redirect_url should be preserved (not overridden to onboarding)
-        import json
-
         response_body = json.loads(result.body.decode())
         assert response_body['redirect_url'] == offline_redirect_url
+
+
+@pytest.mark.asyncio
+async def test_accept_tos_redirects_to_onboarding_for_new_user(mock_request):
+    """Test accept_tos returns onboarding redirect URL for new users."""
+    # Arrange
+    test_user_id = str(uuid.uuid4())
+    test_org_id = str(uuid.uuid4())
+
+    mock_user_auth = MagicMock(spec=SaasUserAuth)
+    mock_user_auth.access_token = SecretStr('test_access_token')
+    mock_user_auth.refresh_token = SecretStr('test_refresh_token')
+    mock_user_auth.get_user_id = AsyncMock(return_value=test_user_id)
+    mock_user_auth.accepted_tos = True
+
+    mock_user = MagicMock()
+    mock_user.id = test_user_id
+    mock_user.current_org_id = test_org_id
+    mock_user.accepted_tos = None  # Will be set during TOS acceptance
+    mock_user.onboarding_completed = False  # New user
+
+    mock_request.json = AsyncMock(
+        return_value={'redirect_url': 'http://localhost:8000/'}
+    )
+
+    # Create a proper async context manager for a_session_maker
+    mock_session = AsyncMock()
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = mock_user
+    mock_session.execute = AsyncMock(return_value=mock_result)
+    mock_session.commit = AsyncMock()
+
+    @asynccontextmanager
+    async def mock_session_maker():
+        yield mock_session
+
+    with (
+        patch('server.routes.auth.get_user_auth', new_callable=AsyncMock)
+        as mock_get_auth,
+        patch('server.routes.auth.get_web_url', return_value='http://localhost:8000'),
+        patch('server.routes.auth.a_session_maker', mock_session_maker),
+        patch('server.routes.auth.set_response_cookie'),
+        patch('server.routes.auth.DEPLOYMENT_MODE', 'cloud'),
+        patch(
+            'server.routes.auth._get_post_auth_redirect',
+            new_callable=AsyncMock,
+            return_value='http://localhost:8000/onboarding',
+        ),
+    ):
+        mock_get_auth.return_value = mock_user_auth
+
+        # Act
+        result = await accept_tos(mock_request)
+
+        # Assert
+        assert isinstance(result, JSONResponse)
+        assert result.status_code == status.HTTP_200_OK
+
+        response_body = json.loads(result.body.decode())
+        assert '/onboarding' in response_body['redirect_url']

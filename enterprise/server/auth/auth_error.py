@@ -29,7 +29,13 @@ class CookieError(AuthError):
 
 
 class TosNotAcceptedError(AuthError):
-    """Error when decoding an auth cookie"""
+    """Error when user has not accepted the terms of service"""
+
+    pass
+
+
+class OnboardingNotCompletedError(AuthError):
+    """Error when user has not completed onboarding"""
 
     pass
 

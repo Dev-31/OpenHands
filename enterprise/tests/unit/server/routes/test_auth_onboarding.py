@@ -62,6 +62,16 @@ class TestShouldRedirectToOnboarding:
         assert result is False
 
     @pytest.mark.asyncio
+    async def test_returns_false_when_onboarding_completed_is_none(self, mock_user):
+        """Test that existing users (NULL onboarding_completed) are not redirected."""
+        mock_user.onboarding_completed = None
+
+        with patch('server.routes.auth.DEPLOYMENT_MODE', 'cloud'):
+            result = await _should_redirect_to_onboarding('user-123', mock_user)
+
+        assert result is False
+
+    @pytest.mark.asyncio
     async def test_returns_true_for_cloud_mode_new_user(self, mock_user):
         """Test that cloud mode users with incomplete onboarding are redirected."""
         mock_user.onboarding_completed = False

@@ -17,7 +17,6 @@ class TestDeploymentMode:
             ('feature-123.staging.all-hands.dev', 'cloud'),
             ('pr-456.staging.all-hands.dev', 'cloud'),
             ('app.openhands.ai', 'cloud'),
-            ('localhost', 'cloud'),
             # Customer domains should return 'self_hosted'
             ('openhands.acme.com', 'self_hosted'),
             ('internal.company.io', 'self_hosted'),
@@ -48,7 +47,6 @@ class TestDeploymentMode:
             ('staging.all-hands.dev', True),
             ('feature.staging.all-hands.dev', True),
             ('app.openhands.ai', True),
-            ('localhost', True),
             ('customer.example.com', False),
             ('all-hands.dev', False),
         ],

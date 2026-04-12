@@ -586,13 +586,22 @@ async def _should_redirect_to_onboarding(user_id: str, user: User) -> bool:
     to / if the flag is disabled. This avoids needing helm chart changes.
 
     Returns True if:
-    - User has not completed onboarding
+    - User has onboarding_completed explicitly set to False (new users)
     - Either:
       - Deployment mode is 'cloud' (all users)
       - Deployment mode is 'self_hosted' AND user is the super admin
         (first owner in their current org to accept TOS)
+
+    Returns False if:
+    - User has onboarding_completed=True (already completed)
+    - User has onboarding_completed=None (existing users before this feature)
     """
-    if user.onboarding_completed:
+    # Already completed onboarding
+    if user.onboarding_completed is True:
+        return False
+
+    # Existing user before this feature (NULL in database)
+    if user.onboarding_completed is None:
         return False
 
     # Cloud SaaS: all users go to onboarding

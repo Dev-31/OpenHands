@@ -1,3 +1,4 @@
+import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -9,9 +10,11 @@ from server.auth.auth_error import (
     CookieError,
     ExpiredError,
     NoCredentialsError,
+    OnboardingNotCompletedError,
 )
 from server.auth.saas_user_auth import SaasUserAuth
 from server.middleware import SetAuthCookieMiddleware
+from storage.user import User
 
 from openhands.server.user_auth.user_auth import AuthType
 
@@ -64,15 +67,26 @@ async def test_middleware_with_cookie_no_refresh(
         mock_config.jwt_secret.get_secret_value.return_value = 'test_secret'
 
         mock_request.cookies = {'keycloak_auth': 'test_cookie'}
+        mock_request.url = MagicMock()
+        mock_request.url.hostname = 'localhost'
+        mock_request.url.path = '/api/test'
         mock_call_next = AsyncMock(return_value=mock_response)
 
         mock_user_auth = MagicMock(spec=SaasUserAuth)
         mock_user_auth.refreshed = False
         mock_user_auth.auth_type = AuthType.COOKIE
+        mock_user_auth.accepted_tos = True
+        mock_user_auth.email_verified = True
 
-        with patch(
-            'server.middleware.SetAuthCookieMiddleware._get_user_auth',
-            return_value=mock_user_auth,
+        with (
+            patch(
+                'server.middleware.SetAuthCookieMiddleware._get_user_auth',
+                return_value=mock_user_auth,
+            ),
+            patch(
+                'server.middleware.SetAuthCookieMiddleware._check_onboarding',
+                new_callable=AsyncMock,
+            ),
         ):
             result = await middleware(mock_request, mock_call_next)
 
@@ -95,6 +109,9 @@ async def test_middleware_with_cookie_and_refresh(
         mock_config.jwt_secret.get_secret_value.return_value = 'test_secret'
 
         mock_request.cookies = {'keycloak_auth': 'test_cookie'}
+        mock_request.url = MagicMock()
+        mock_request.url.hostname = 'app.all-hands.dev'
+        mock_request.url.path = '/api/test'
         mock_call_next = AsyncMock(return_value=mock_response)
 
         mock_user_auth = MagicMock(spec=SaasUserAuth)
@@ -102,7 +119,9 @@ async def test_middleware_with_cookie_and_refresh(
         mock_user_auth.access_token = SecretStr('new_access_token')
         mock_user_auth.refresh_token = SecretStr('new_refresh_token')
         mock_user_auth.accepted_tos = True  # Set the accepted_tos property on the mock
+        mock_user_auth.email_verified = True
         mock_user_auth.auth_type = AuthType.COOKIE
+        mock_user_auth.get_user_id = AsyncMock(return_value='test_user_id')
 
         with (
             patch(
@@ -110,6 +129,11 @@ async def test_middleware_with_cookie_and_refresh(
                 return_value=mock_user_auth,
             ),
             patch('server.middleware.set_response_cookie') as mock_set_cookie,
+            patch(
+                'server.middleware.SetAuthCookieMiddleware._check_onboarding',
+                new_callable=AsyncMock,
+            ),
+            patch('server.middleware.schedule_gitlab_repo_sync'),
         ):
             result = await middleware(mock_request, mock_call_next)
 
@@ -366,3 +390,198 @@ async def test_middleware_does_not_skip_similar_non_webhook_paths(
         assert result.status_code == status.HTTP_401_UNAUTHORIZED
         # Should NOT call next for non-webhook paths when auth is missing
         mock_call_next.assert_not_called()
+
+
+# --- Tests for _check_onboarding ---
+
+
+@pytest.fixture
+def mock_user_for_onboarding():
+    """Create a mock User object for onboarding tests."""
+    user = MagicMock(spec=User)
+    user.id = uuid.uuid4()
+    user.current_org_id = uuid.uuid4()
+    user.onboarding_completed = False
+    return user
+
+
+@pytest.mark.asyncio
+async def test_check_onboarding_skips_complete_onboarding_path(middleware):
+    """Test that _check_onboarding skips /api/complete_onboarding path."""
+    mock_request = MagicMock(spec=Request)
+    mock_request.url = MagicMock()
+    mock_request.url.path = '/api/complete_onboarding'
+
+    mock_user_auth = MagicMock(spec=SaasUserAuth)
+    mock_user_auth.accepted_tos = True
+
+    # Should return without raising, even if user needs onboarding
+    await middleware._check_onboarding(mock_request, mock_user_auth)
+
+
+@pytest.mark.asyncio
+async def test_check_onboarding_skips_when_tos_not_accepted(middleware):
+    """Test that _check_onboarding skips when TOS is not accepted."""
+    mock_request = MagicMock(spec=Request)
+    mock_request.url = MagicMock()
+    mock_request.url.path = '/api/conversations'
+
+    mock_user_auth = MagicMock(spec=SaasUserAuth)
+    mock_user_auth.accepted_tos = False
+
+    # Should return without raising
+    await middleware._check_onboarding(mock_request, mock_user_auth)
+
+
+@pytest.mark.asyncio
+async def test_check_onboarding_raises_when_onboarding_needed(
+    middleware, mock_user_for_onboarding
+):
+    """Test that _check_onboarding raises OnboardingNotCompletedError when needed."""
+    mock_request = MagicMock(spec=Request)
+    mock_request.url = MagicMock()
+    mock_request.url.path = '/api/conversations'
+
+    user_id = str(mock_user_for_onboarding.id)
+    mock_user_auth = MagicMock(spec=SaasUserAuth)
+    mock_user_auth.accepted_tos = True
+    mock_user_auth.get_user_id = AsyncMock(return_value=user_id)
+
+    with (
+        patch(
+            'server.middleware.UserStore.get_user_by_id',
+            new_callable=AsyncMock,
+            return_value=mock_user_for_onboarding,
+        ),
+        patch(
+            'server.middleware._should_redirect_to_onboarding',
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+    ):
+        with pytest.raises(OnboardingNotCompletedError):
+            await middleware._check_onboarding(mock_request, mock_user_auth)
+
+
+@pytest.mark.asyncio
+async def test_check_onboarding_does_not_raise_when_completed(
+    middleware, mock_user_for_onboarding
+):
+    """Test that _check_onboarding does not raise when onboarding is completed."""
+    mock_request = MagicMock(spec=Request)
+    mock_request.url = MagicMock()
+    mock_request.url.path = '/api/conversations'
+
+    user_id = str(mock_user_for_onboarding.id)
+    mock_user_auth = MagicMock(spec=SaasUserAuth)
+    mock_user_auth.accepted_tos = True
+    mock_user_auth.get_user_id = AsyncMock(return_value=user_id)
+
+    with (
+        patch(
+            'server.middleware.UserStore.get_user_by_id',
+            new_callable=AsyncMock,
+            return_value=mock_user_for_onboarding,
+        ),
+        patch(
+            'server.middleware._should_redirect_to_onboarding',
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+    ):
+        # Should not raise
+        await middleware._check_onboarding(mock_request, mock_user_auth)
+
+
+@pytest.mark.asyncio
+async def test_middleware_returns_403_for_onboarding_not_completed(
+    middleware, mock_user_for_onboarding
+):
+    """Test that middleware returns 403 when OnboardingNotCompletedError is raised."""
+    mock_request = MagicMock(spec=Request)
+    mock_request.cookies = {'keycloak_auth': 'test_cookie'}
+    mock_request.url = MagicMock()
+    mock_request.url.hostname = 'localhost'
+    mock_request.url.path = '/api/conversations'
+
+    mock_response = MagicMock(spec=Response)
+    mock_call_next = AsyncMock(return_value=mock_response)
+
+    user_id = str(mock_user_for_onboarding.id)
+    mock_user_auth = MagicMock(spec=SaasUserAuth)
+    mock_user_auth.refreshed = False
+    mock_user_auth.auth_type = AuthType.COOKIE
+    mock_user_auth.accepted_tos = True
+    mock_user_auth.email_verified = True
+    mock_user_auth.get_user_id = AsyncMock(return_value=user_id)
+
+    with (
+        patch('server.middleware.jwt.decode') as mock_decode,
+        patch('server.middleware.config') as mock_config,
+        patch(
+            'server.middleware.SetAuthCookieMiddleware._get_user_auth',
+            return_value=mock_user_auth,
+        ),
+        patch(
+            'server.middleware.UserStore.get_user_by_id',
+            new_callable=AsyncMock,
+            return_value=mock_user_for_onboarding,
+        ),
+        patch(
+            'server.middleware._should_redirect_to_onboarding',
+            new_callable=AsyncMock,
+            return_value=True,
+        ),
+    ):
+        mock_decode.return_value = {'accepted_tos': True}
+        mock_config.jwt_secret.get_secret_value.return_value = 'test_secret'
+
+        result = await middleware(mock_request, mock_call_next)
+
+        assert isinstance(result, JSONResponse)
+        assert result.status_code == status.HTTP_403_FORBIDDEN
+        assert 'OnboardingNotCompletedError' in decode_body(result.body)
+
+
+# Base paths that should be skipped for onboarding check
+ONBOARDING_SKIP_PATH_PREFIXES = (
+    '/api/complete_onboarding',
+    '/api/authenticate',
+    '/api/logout',
+    '/api/settings',
+    '/api/v1/web-client/config',
+    '/api/organizations',
+    '/api/email',
+)
+
+
+def _generate_skip_paths():
+    """Generate test paths including base paths and subpaths."""
+    paths = list(ONBOARDING_SKIP_PATH_PREFIXES)
+    # Add some subpaths to test startswith behavior
+    paths.extend([
+        '/api/organizations/test-org-id',
+        '/api/organizations/test-org-id/members',
+        '/api/email/resend',
+        '/api/settings/user',
+    ])
+    return paths
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', _generate_skip_paths())
+async def test_check_onboarding_skips_exempt_paths(middleware, path):
+    """Test that _check_onboarding skips paths that should be exempt."""
+    from types import SimpleNamespace
+
+    mock_request = MagicMock(spec=Request)
+    mock_request.url = SimpleNamespace(path=path)
+
+    mock_user_auth = MagicMock(spec=SaasUserAuth)
+    mock_user_auth.accepted_tos = True
+
+    # Should return without raising, even if user needs onboarding
+    await middleware._check_onboarding(mock_request, mock_user_auth)
+
+
+

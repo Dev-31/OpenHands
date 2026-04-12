@@ -8,12 +8,14 @@ from server.auth.auth_error import (
     AuthError,
     EmailNotVerifiedError,
     NoCredentialsError,
+    OnboardingNotCompletedError,
     TosNotAcceptedError,
 )
 from server.auth.gitlab_sync import schedule_gitlab_repo_sync
 from server.auth.saas_user_auth import SaasUserAuth, token_manager
-from server.routes.auth import set_response_cookie
+from server.routes.auth import _should_redirect_to_onboarding, set_response_cookie
 from server.utils.url_utils import get_cookie_domain, get_cookie_samesite
+from storage.user_store import UserStore
 
 from openhands.core.logger import openhands_logger as logger
 from openhands.server.user_auth.user_auth import AuthType, UserAuth, get_user_auth
@@ -65,7 +67,14 @@ class SetAuthCookieMiddleware:
             ):
                 raise EmailNotVerifiedError
 
+            # Check onboarding (only if TOS accepted and on applicable paths)
+            await self._check_onboarding(request, user_auth)
+
             return response
+        except OnboardingNotCompletedError:
+            return JSONResponse(
+                {'error': 'OnboardingNotCompletedError'}, status.HTTP_403_FORBIDDEN
+            )
         except EmailNotVerifiedError as e:
             return JSONResponse(
                 {'error': str(e) or e.__class__.__name__}, status.HTTP_403_FORBIDDEN
@@ -150,6 +159,37 @@ class SetAuthCookieMiddleware:
         if accepted_tos is False and request.url.path != '/api/accept_tos':
             logger.warning('User has not accepted the terms of service')
             raise TosNotAcceptedError
+
+    async def _check_onboarding(self, request: Request, user_auth: SaasUserAuth):
+        """Check if user needs to complete onboarding."""
+        # Skip for certain paths needed by the onboarding page and basic app functionality
+        # Uses startswith to cover all subpaths (e.g., /api/organizations/123/members)
+        skip_path_prefixes = (
+            '/api/complete_onboarding',
+            '/api/authenticate',
+            '/api/logout',
+            '/api/settings',
+            '/api/v1/web-client/config',
+            '/api/organizations',
+            '/api/email',
+        )
+        if any(request.url.path.startswith(prefix) for prefix in skip_path_prefixes):
+            return
+
+        # Only check if TOS is accepted
+        if not user_auth.accepted_tos:
+            return
+
+        user_id = await user_auth.get_user_id()
+        if not user_id:
+            return
+
+        user = await UserStore.get_user_by_id(user_id)
+        if not user:
+            return
+
+        if await _should_redirect_to_onboarding(user_id, user):
+            raise OnboardingNotCompletedError
 
     def _should_attach(self, request: Request) -> bool:
         if request.method == 'OPTIONS':

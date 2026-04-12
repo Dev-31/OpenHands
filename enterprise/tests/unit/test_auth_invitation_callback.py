@@ -179,3 +179,79 @@ class TestAuthCallbackInvitationErrors:
                 redirect_url = f'{redirect_url}?already_member=true'
 
         assert redirect_url == 'https://app.example.com/?already_member=true'
+
+
+class TestInvitationSuccessFlag:
+    """Test cases for invitation_success flag - only appended on actual success."""
+
+    def test_invitation_success_only_on_success(self):
+        """Test that invitation_success=true is only appended when invitation succeeds."""
+        from server.routes.org_invitation_models import InvitationExpiredError
+
+        redirect_url = 'https://app.example.com/'
+        invitation_accepted = False
+
+        # Simulate invitation processing
+        try:
+            # Simulate failure
+            raise InvitationExpiredError()
+        except InvitationExpiredError:
+            if '?' in redirect_url:
+                redirect_url = f'{redirect_url}&invitation_expired=true'
+            else:
+                redirect_url = f'{redirect_url}?invitation_expired=true'
+
+        # invitation_success should NOT be appended because invitation_accepted is False
+        if invitation_accepted:
+            if '?' in redirect_url:
+                redirect_url = f'{redirect_url}&invitation_success=true'
+            else:
+                redirect_url = f'{redirect_url}?invitation_success=true'
+
+        assert 'invitation_success=true' not in redirect_url
+        assert 'invitation_expired=true' in redirect_url
+
+    def test_invitation_success_appended_on_success(self):
+        """Test that invitation_success=true is appended when invitation succeeds."""
+        redirect_url = 'https://app.example.com/'
+        invitation_accepted = False
+
+        # Simulate successful invitation processing
+        try:
+            # Simulate success (no exception raised)
+            invitation_accepted = True
+        except Exception:
+            pass
+
+        # invitation_success should be appended because invitation_accepted is True
+        if invitation_accepted:
+            if '?' in redirect_url:
+                redirect_url = f'{redirect_url}&invitation_success=true'
+            else:
+                redirect_url = f'{redirect_url}?invitation_success=true'
+
+        assert 'invitation_success=true' in redirect_url
+
+    def test_invitation_success_not_appended_on_email_mismatch(self):
+        """Test that invitation_success=true is NOT appended on EmailMismatchError."""
+        from server.routes.org_invitation_models import EmailMismatchError
+
+        redirect_url = 'https://app.example.com/'
+        invitation_accepted = False
+
+        try:
+            raise EmailMismatchError()
+        except EmailMismatchError:
+            if '?' in redirect_url:
+                redirect_url = f'{redirect_url}&email_mismatch=true'
+            else:
+                redirect_url = f'{redirect_url}?email_mismatch=true'
+
+        if invitation_accepted:
+            if '?' in redirect_url:
+                redirect_url = f'{redirect_url}&invitation_success=true'
+            else:
+                redirect_url = f'{redirect_url}?invitation_success=true'
+
+        assert 'invitation_success=true' not in redirect_url
+        assert 'email_mismatch=true' in redirect_url
