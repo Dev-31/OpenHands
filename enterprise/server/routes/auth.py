@@ -30,7 +30,6 @@ from server.config import sign_token
 from server.constants import (
     DEPLOYMENT_MODE,
     IS_FEATURE_ENV,
-    IS_LOCAL_ENV,
 )
 from server.routes.event_webhook import _get_session_api_key, _get_user_id
 from server.services.org_invitation_service import (

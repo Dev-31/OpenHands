@@ -2344,8 +2344,9 @@ async def test_accept_tos_redirects_to_onboarding_for_new_user(mock_request):
         yield mock_session
 
     with (
-        patch('server.routes.auth.get_user_auth', new_callable=AsyncMock)
-        as mock_get_auth,
+        patch(
+            'server.routes.auth.get_user_auth', new_callable=AsyncMock
+        ) as mock_get_auth,
         patch('server.routes.auth.get_web_url', return_value='http://localhost:8000'),
         patch('server.routes.auth.a_session_maker', mock_session_maker),
         patch('server.routes.auth.set_response_cookie'),

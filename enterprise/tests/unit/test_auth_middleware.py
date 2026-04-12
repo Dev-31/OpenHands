@@ -559,12 +559,14 @@ def _generate_skip_paths():
     """Generate test paths including base paths and subpaths."""
     paths = list(ONBOARDING_SKIP_PATH_PREFIXES)
     # Add some subpaths to test startswith behavior
-    paths.extend([
-        '/api/organizations/test-org-id',
-        '/api/organizations/test-org-id/members',
-        '/api/email/resend',
-        '/api/settings/user',
-    ])
+    paths.extend(
+        [
+            '/api/organizations/test-org-id',
+            '/api/organizations/test-org-id/members',
+            '/api/email/resend',
+            '/api/settings/user',
+        ]
+    )
     return paths
 
 
@@ -582,6 +584,3 @@ async def test_check_onboarding_skips_exempt_paths(middleware, path):
 
     # Should return without raising, even if user needs onboarding
     await middleware._check_onboarding(mock_request, mock_user_auth)
-
-
-
